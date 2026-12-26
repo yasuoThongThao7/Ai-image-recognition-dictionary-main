@@ -1,0 +1,316 @@
+﻿@page "/Camera"
+@using System.Text.Json
+@using System.Text.Json.Serialization
+@inject IJSRuntime JSRuntime
+@inject HttpClient Http
+@implements IAsyncDisposable
+
+<div class="camera-container">
+    <div class="header">
+        <h1>📸 Nhận Diện Từ Vựng</h1>
+        <p class="subtitle">Sử dụng AI YOLO để nhận diện đối tượng và hiển thị từ vựng</p>
+    </div>
+
+    <div class="control-panel">
+        <button class="btn btn-warning" @onclick="FetchNewDetection">
+            <i class="fa-solid fa-sync"></i>
+            Reset & Lấy đối tượng mới
+        </button>
+        <span class="status-fetch">@fetchStatusMessage</span>
+    </div>
+    
+    <div class="results-section">
+        <div class="detected-objects">
+            <h3>Đối tượng đã nhận diện</h3>
+            @if (detectedObjects.Count == 0)
+            {
+                <p class="text-muted">Chưa có đối tượng nào. Nhấn "Reset & Lấy đối tượng mới"</p>
+            }
+            else
+            {
+                <div class="objects-list">
+                    @foreach (var obj in detectedObjects)
+                    {
+                        <div class="object-card" @onclick="() => SelectObject(obj)">
+                            <img src="@obj.ThumbnailUrl" alt="@obj.Label" />
+                            <div class="object-info">
+                                <h4>@obj.Label</h4>
+                                <p>@obj.Vocabulary</p>
+                                <small>Độ chính xác: @((obj.Confidence * 100).ToString("F1"))%</small>
+                                <br />
+                                <small>@obj.DetectedTime.ToString("HH:mm:ss")</small>
+                            </div>
+                        </div>
+                    }
+                </div>
+            }
+        </div>
+
+        <div class="vocabulary-panel">
+            <h3>Từ vựng đã lưu (@savedVocabulary.Count)</h3>
+            @if (savedVocabulary.Count == 0)
+            {
+                <p class="text-muted">Chưa có từ vựng nào</p>
+            }
+            else
+            {
+                <ul class="vocab-list">
+                    @foreach (var vocab in savedVocabulary)
+                    {
+                        <li>
+                            <strong>@vocab.Word</strong>: @vocab.Meaning
+                            <button class="btn-remove" @onclick="() => RemoveVocabulary(vocab)">
+                                <i class="fa-solid fa-trash"></i>
+                            </button>
+                        </li>
+                    }
+                </ul>
+            }
+        </div>
+    </div>
+</div>
+
+@if (selectedObject != null)
+{
+    <div class="modal-overlay" @onclick="CloseObjectModal">
+        <div class="modal-content" @onclick:stopPropagation>
+             <div class="modal-header">
+                <h3>Chi tiết đối tượng</h3>
+                <button class="close-btn" @onclick="CloseObjectModal">
+                    <i class="fa-solid fa-times"></i>
+                </button>
+            </div>
+            <div class="modal-body">
+                <div class="object-detail">
+                    <img src="@selectedObject.ThumbnailUrl" alt="@selectedObject.Label" />
+                    <div class="detail-info">
+                        <h4>@selectedObject.Label</h4>
+                        
+                        {{-- DÒNG NÀY ĐÃ ĐƯỢC SỬA: obj -> selectedObject --}}
+                        <small>Độ chính xác: @((selectedObject.Confidence * 100).ToString("F1"))%</small> 
+                        
+                        <p><strong>Từ vựng:</strong> @selectedObject.Vocabulary</p>
+                        <p><strong>Thời gian:</strong> @selectedObject.DetectedTime.ToString("HH:mm:ss")</p>
+                    </div>
+                </div>
+                 <div class="vocabulary-actions">
+                    <button class="btn btn-primary" @onclick="() => SaveToVocabulary(selectedObject)">
+                        <i class="fa-solid fa-save"></i>
+                        Lưu vào từ vựng
+                    </button>
+                </div>
+            </div>
+        </div>
+    </div>
+}
+
+@code {
+    
+    // Biến trạng thái
+    private double minConfidence = 0.4;
+    private DetectedObject? selectedObject = null;
+    private string fetchStatusMessage = "Sẵn sàng fetch dữ liệu mới từ YOLO.";
+    
+    // Danh sách đối tượng
+    private List<DetectedObject> detectedObjects = new List<DetectedObject>();
+    private List<SavedVocabulary> savedVocabulary = new List<SavedVocabulary>();
+
+    private Timer? autoDetectionTimer;
+    private const int AUTO_DETECTION_INTERVAL = 5000; // 5 giây
+    
+    private const string DJANGO_FETCH_API_URL = "http://192.168.1.7:8000/api/get-last-detection/";
+    
+    protected override async Task OnInitializedAsync()
+    {
+        try
+        {
+            InitializeSampleData();
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"[INIT ERROR] Lỗi khởi tạo dữ liệu: {ex.Message}");
+        }
+        await Task.CompletedTask;
+    }
+
+    private void InitializeSampleData()
+    {
+        if (savedVocabulary.Count == 0)
+        {
+            savedVocabulary.Add(new SavedVocabulary { Word = "Dog", Meaning = "Con chó" });
+            savedVocabulary.Add(new SavedVocabulary { Word = "Cat", Meaning = "Con mèo" });
+            savedVocabulary.Add(new SavedVocabulary { Word = "Book", Meaning = "Sách" });
+        }
+    }
+    
+    // ===========================================
+    // HÀM FETCH DỮ LIỆU TỪ DJANGO
+    // ===========================================
+    private async Task FetchNewDetection()
+    {
+        fetchStatusMessage = "Đang kiểm tra đối tượng mới từ Django...";
+        StateHasChanged();
+
+        try
+        {
+            var response = await Http.GetAsync(DJANGO_FETCH_API_URL);
+
+            if (response.IsSuccessStatusCode)
+            {
+                var responseContent = await response.Content.ReadAsStringAsync();
+                var options = new JsonSerializerOptions { PropertyNameCaseInsensitive = true };
+                var apiResponse = JsonSerializer.Deserialize<DjangoFetchResponse>(responseContent, options);
+
+                if (apiResponse?.Success == true && apiResponse.Detection != null)
+                {
+                    var detection = apiResponse.Detection;
+                    
+                    var newObject = new DetectedObject
+                    {
+                        Id = Guid.NewGuid().ToString(),
+                        Label = detection.Label,
+                        Confidence = detection.Confidence,
+                        Vocabulary = detection.Vocabulary,
+                        ThumbnailUrl = detection.Thumbnail,
+                        DetectedTime = DateTime.TryParse(detection.DetectedTime, out var dt) ? dt : DateTime.Now
+                    };
+                    detectedObjects.Insert(0, newObject);
+
+                    SaveToVocabulary(newObject); 
+
+                    fetchStatusMessage = $"✅ Đã nhận và lưu: {detection.Label} ({detection.Vocabulary})";
+                }
+                else
+                {
+                    fetchStatusMessage = "Không có đối tượng mới nào được YOLO phát âm.";
+                }
+            }
+            else
+            {
+                fetchStatusMessage = $"❌ Lỗi API Fetch: {response.StatusCode}. Đảm bảo Django Server đang chạy và CORS được cấu hình.";
+                Console.WriteLine($"API Error {response.StatusCode}: {await response.Content.ReadAsStringAsync()}");
+                AddSampleDetection();
+            }
+        }
+        catch (Exception ex)
+        {
+            fetchStatusMessage = "❌ Lỗi kết nối hoặc xử lý dữ liệu. Kiểm tra địa chỉ API/CORS.";
+            Console.WriteLine($"Lỗi Fetch: {ex.Message}");
+            AddSampleDetection();
+        }
+        StateHasChanged();
+    }
+    // ===========================================
+
+    // --- CÁC HÀM QUẢN LÝ UI VÀ DỮ LIỆU ---
+
+    private void SaveToVocabulary(DetectedObject obj)
+    {
+        if (!savedVocabulary.Any(v => v.Word.Equals(obj.Label, StringComparison.OrdinalIgnoreCase)))
+        {
+            savedVocabulary.Add(new SavedVocabulary
+            {
+                Word = obj.Label,
+                Meaning = obj.Vocabulary
+            });
+            StateHasChanged();
+        }
+    }
+
+    private void RemoveVocabulary(SavedVocabulary vocab)
+    {
+        savedVocabulary.Remove(vocab);
+        StateHasChanged();
+    }
+    
+    private void SelectObject(DetectedObject obj)
+    {
+        selectedObject = obj;
+        StateHasChanged();
+    }
+
+    private void CloseObjectModal()
+    {
+        selectedObject = null;
+        StateHasChanged();
+    }
+    
+    // Hàm hỗ trợ: Thêm dữ liệu mẫu (fallback)
+    private void AddSampleDetection()
+    {
+        var sample = new { Label = "sample_object", Vocabulary = "Đối tượng mẫu", Confidence = 0.85 };
+        var detectedObject = new DetectedObject
+        {
+            Id = Guid.NewGuid().ToString(),
+            Label = sample.Label,
+            Confidence = sample.Confidence,
+            Vocabulary = sample.Vocabulary,
+            ThumbnailUrl = $"data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='200' height='150' viewBox='0 0 200 150'%3E%3Crect width='200' height='150' fill='%23f0f0f0'/%3E%3Ctext x='100' y='75' text-anchor='middle' dy='0.3em' font-family='Arial' font-size='14' fill='%23666'%3E{sample.Label}%3C/text%3E%3C/svg%3E",
+            DetectedTime = DateTime.Now
+        };
+        
+        if (detectedObjects.Count < 5) 
+        {
+            detectedObjects.Insert(0, detectedObject);
+        }
+    }
+    
+    // Dọn dẹp tài nguyên
+    private void StopAutoDetection()
+    {
+        autoDetectionTimer?.Dispose();
+        autoDetectionTimer = null;
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        StopAutoDetection();
+        await Task.CompletedTask;
+    }
+
+    // ============ CÁC LỚP DỮ LIỆU ============
+
+    private class DetectedObject
+    {
+        public string Id { get; set; } = "";
+        public string Label { get; set; } = "";
+        public double Confidence { get; set; }
+        public string Vocabulary { get; set; } = "";
+        public string ThumbnailUrl { get; set; } = "";
+        public DateTime DetectedTime { get; set; }
+    }
+
+    private class SavedVocabulary
+    {
+        public string Word { get; set; } = "";
+        public string Meaning { get; set; } = "";
+    }
+    
+    // Model cho phản hồi từ API Fetch mới
+    private class DjangoFetchResponse
+    {
+        [JsonPropertyName("success")]
+        public bool Success { get; set; }
+        
+        [JsonPropertyName("detection")]
+        public DetectionData? Detection { get; set; }
+    }
+    
+    private class DetectionData
+    {
+        [JsonPropertyName("label")]
+        public string Label { get; set; } = "";
+        
+        [JsonPropertyName("vocabulary")]
+        public string Vocabulary { get; set; } = "";
+        
+        [JsonPropertyName("confidence")]
+        public double Confidence { get; set; }
+        
+        [JsonPropertyName("detected_time")]
+        public string DetectedTime { get; set; } = "";
+        
+        [JsonPropertyName("thumbnail")]
+        public string Thumbnail { get; set; } = "";
+    }
+}
