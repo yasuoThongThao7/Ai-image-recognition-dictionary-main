@@ -157,7 +157,7 @@ Simultaneously, the system sends the detection result (image + vocabulary) to a 
 
 ```bash
 # Clone the repository
-git clone https://github.com/hanami88/Ai-image-recognition-dictionary
+git clone https://github.com/yasuoThongThao7/Ai-image-recognition-dictionary-main
 cd Ai-image-recognition-dictionary/backend
 
 # Create virtual environment
